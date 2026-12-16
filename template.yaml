@@ -66,6 +66,13 @@ Resources:
           MODEL: !Ref ModelName
           LLM_BASE_URL: !Ref LlmBaseUrl
           LOG_LEVEL: INFO
+          # Vacías a propósito: en AWS las rellena el secreto (SECRET_ARN). Se declaran solo para
+          # que `sam local --env-vars env.json` pueda inyectarlas (SAM ignora las no declaradas).
+          OPENAI_API_KEY: ""
+          LLM_API_KEY: ""
+          VT_API_KEY: ""
+          ABUSEIPDB_API_KEY: ""
+          THREATFOX_AUTH_KEY: ""
       Policies:
         # Mínimo privilegio: solo puede leer su propio secreto.
         - AWSSecretsManagerGetSecretValuePolicy:

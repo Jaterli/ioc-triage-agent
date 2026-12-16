@@ -69,6 +69,27 @@ Los tests usan `httpx.MockTransport` para las APIs y un modelo falso que impleme
 la interfaz `Model` del SDK, así que prueban el bucle completo (llamada a herramienta,
 resultado y veredicto) sin coste.
 
+### API local con SAM (Docker)
+
+Ejecuta la Lambda en el runtime oficial tras un API Gateway local. Requiere Docker y
+SAM CLI (`uv tool install aws-sam-cli`).
+
+```bash
+cp env.example.json env.json        # rellenar con las claves; env.json NO se versiona
+sam build --use-container           # sin Python 3.13 + pip en el PATH, construye en el contenedor de Lambda
+sam local start-api --env-vars env.json --skip-pull-image --warm-containers EAGER
+
+curl -X POST http://127.0.0.1:3000/triage -d '{"indicator": "8.8.8.8"}'
+```
+
+- `SECRET_ARN` va vacío en `env.json`: así `config.py` lee las claves del entorno en vez de Secrets Manager.
+- Las claves están declaradas vacías en `template.yaml` porque `sam local` solo inyecta variables
+  declaradas; en AWS siguen vacías y las rellena el secreto.
+- `--skip-pull-image` evita que SAM consulte el registro en cada petición (en WSL falla el gestor de
+  credenciales de Docker Desktop y devuelve 502).
+- En local no se aplican la API key ni el throttling del usage plan.
+- Tras cambiar el código hay que repetir `sam build`.
+
 ## Despliegue en AWS
 
 Requisitos: cuenta de AWS, [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html),

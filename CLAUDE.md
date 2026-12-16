@@ -21,11 +21,13 @@ Hecho y verificado:
   8.8.8.8 → `clean` (90); entrada no válida → 400 sin llamar al modelo. Con IPs recién reportadas en AbuseIPDB
   (16-12-2026): 85.217.149.19 y 80.223.201.173 → `malicious` (90-95; 10-12 detecciones en VT, AbuseIPDB 100);
   213.188.85.213 y 187.13.134.251 → `suspicious` (70; pocas denuncias, 0 en VT). Ninguna estaba en ThreatFox.
-- `template.yaml` pasa `cfn-lint`. Paquete de la Lambda ~60 MB (límite 250 MB).
+- `template.yaml` pasa `cfn-lint`. Paquete de la Lambda ~56 MB (límite 250 MB).
+- **Probado con `sam local start-api`** (SAM CLI 1.175 instalado, Docker OK): 200 / 400 correctos. Primera
+  petición ~20 s (arranque en frío importando desde `/mnt/e`, lento en WSL), después 3-9 s. Pasos en el README.
 
 Pendiente (por orden):
 1. **Primer commit**: el repo tiene `git init` pero ningún commit. Solo cuando el usuario lo pida.
-2. **Despliegue en AWS**: no hecho. Faltan en la máquina AWS CLI v2 y SAM CLI (`uv tool install aws-sam-cli`).
+2. **Despliegue en AWS**: no hecho. Falta en la máquina AWS CLI v2 (SAM CLI ya instalado).
    Pasos en el README. Antes: alerta de AWS Budgets (p. ej. 5 €).
 3. Subir a GitHub como proyecto público de portfolio (revisar antes que no se cuela ningún secreto).
 4. Ideas, sin decidir:
@@ -96,6 +98,9 @@ uv run ioc-triage-agent 8.8.8.8
 uvx cfn-lint template.yaml
 uv export --no-dev --no-hashes --no-emit-project --no-header -o src/requirements.txt   # si cambian dependencias
 ```
+
+`env.json` (no se versiona; plantilla `env.example.json`) son las mismas claves para `sam local`, con
+`SECRET_ARN` vacío. En WSL hay que usar `sam build --use-container` y `--skip-pull-image` (ver README).
 
 `.env` actual: Groq (`LLM_BASE_URL`, `LLM_API_KEY`, `MODEL=openai/gpt-oss-120b`) y las claves de VirusTotal,
 AbuseIPDB y ThreatFox. El 16-12-2026 la clave se puso por
