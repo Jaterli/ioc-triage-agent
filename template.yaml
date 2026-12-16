@@ -1,0 +1,104 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  IOC triage agent (OpenAI Agents SDK) en Lambda + API Gateway, con API key,
+  cuota diaria, secretos en Secrets Manager y logs en CloudWatch.
+
+Parameters:
+  ModelName:
+    Type: String
+    Default: ""
+    Description: Modelo. Vacío = modelo por defecto del SDK (solo con OpenAI).
+  LlmBaseUrl:
+    Type: String
+    Default: ""
+    Description: API compatible con OpenAI (p. ej. https://api.groq.com/openai/v1). Vacío = OpenAI.
+  DailyQuota:
+    Type: Number
+    Default: 200
+    Description: Peticiones máximas por día (protege la factura de OpenAI).
+
+Resources:
+  AgentSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AWS::StackName}/api-keys"
+      Description: Claves de OpenAI y de las fuentes de threat intel (rellenar tras el despliegue).
+      SecretString: '{"OPENAI_API_KEY":"","LLM_API_KEY":"","VT_API_KEY":"","ABUSEIPDB_API_KEY":"","THREATFOX_AUTH_KEY":""}'
+
+  AgentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-agent"
+      RetentionInDays: 14
+
+  AgentApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: prod
+      Auth:
+        ApiKeyRequired: true
+        UsagePlan:
+          CreateUsagePlan: PER_API
+          Throttle:
+            BurstLimit: 2
+            RateLimit: 1
+          Quota:
+            Limit: !Ref DailyQuota
+            Period: DAY
+
+  AgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-agent"
+      CodeUri: src/
+      Handler: ioc_triage_agent.handler.lambda_handler
+      Runtime: python3.13
+      Architectures: [x86_64]
+      MemorySize: 512
+      # API Gateway corta a los 29 s; la función no debe pasar de ahí.
+      Timeout: 28
+      LoggingConfig:
+        LogGroup: !Ref AgentLogGroup
+      Environment:
+        Variables:
+          SECRET_ARN: !Ref AgentSecret
+          MODEL: !Ref ModelName
+          LLM_BASE_URL: !Ref LlmBaseUrl
+          LOG_LEVEL: INFO
+      Policies:
+        # Mínimo privilegio: solo puede leer su propio secreto.
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref AgentSecret
+      Events:
+        Triage:
+          Type: Api
+          Properties:
+            RestApiId: !Ref AgentApi
+            Path: /triage
+            Method: post
+
+  AgentErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Errores o timeouts de la función del agente.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AgentFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiUrl:
+    Value: !Sub "https://${AgentApi}.execute-api.${AWS::Region}.amazonaws.com/prod/triage"
+  ApiKeyId:
+    Description: "Ver el valor: aws apigateway get-api-key --api-key <id> --include-value"
+    Value: !Ref AgentApiApiKey
+  SecretArn:
+    Value: !Ref AgentSecret

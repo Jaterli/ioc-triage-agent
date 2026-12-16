@@ -1,0 +1,31 @@
+[project]
+name = "ioc-triage-agent"
+version = "0.1.0"
+description = "Agente de triaje de IOCs con OpenAI Agents SDK desplegado en AWS Lambda"
+readme = "README.md"
+authors = [
+    { name = "Jaterli", email = "jaterli.dev@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "httpx>=0.29.0",
+    "openai-agents>=0.27.0",
+    "pydantic>=2.14.4",
+]
+
+[project.scripts]
+ioc-triage-agent = "ioc_triage_agent:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
