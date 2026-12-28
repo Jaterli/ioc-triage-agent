@@ -92,30 +92,42 @@ curl -X POST http://127.0.0.1:3000/triage -d '{"indicator": "8.8.8.8"}'
 
 ## Despliegue en AWS
 
+Desplegado en `eu-north-1`. La explicación detallada de cada recurso y de cada comando está en
+[docs/GUIA_TECNICA.md](docs/GUIA_TECNICA.md).
+
 Requisitos: cuenta de AWS, [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html),
 SAM CLI (`uv tool install aws-sam-cli`) y Docker.
 
 ```bash
-# 0. Antes de nada: alerta de presupuesto (AWS Console > Billing > Budgets), p. ej. 5 €.
-aws configure                      # o aws configure sso
+# 0. Antes de nada: límite de gasto o alerta de presupuesto en la cuenta (p. ej. 5 €).
+aws login --region eu-north-1      # credenciales temporales (12 h), sin claves de acceso en disco
+aws sts get-caller-identity
 
 # 1. Si cambian las dependencias, regenerar requirements de la Lambda
 uv export --no-dev --no-hashes --no-emit-project --no-header -o src/requirements.txt
 
-# 2. Build en contenedor (binarios compatibles con Lambda) y despliegue
+# 2. Build en contenedor (binarios compatibles con Lambda)
 sam build --use-container
-sam deploy --guided                # stack: ioc-triage-agent, región: eu-west-3 / eu-south-2...
-# Con Groq: sam deploy --parameter-overrides LlmBaseUrl=https://api.groq.com/openai/v1 ModelName=openai/gpt-oss-120b
 
-# 3. Rellenar el secreto (no se guarda en la plantilla ni en git)
-aws secretsmanager put-secret-value --secret-id ioc-triage-agent/api-keys \
-  --secret-string '{"OPENAI_API_KEY":"sk-...","LLM_API_KEY":"","VT_API_KEY":"...","ABUSEIPDB_API_KEY":"...","THREATFOX_AUTH_KEY":"..."}'
+# 3. Changeset sin ejecutar: revisar qué se va a crear o cambiar y después ejecutarlo
+sam deploy --stack-name ioc-triage-agent --region eu-north-1 --resolve-s3 --capabilities CAPABILITY_IAM \
+  --no-execute-changeset \
+  --parameter-overrides LlmBaseUrl=https://api.groq.com/openai/v1 ModelName=openai/gpt-oss-120b DailyQuota=200
+aws cloudformation execute-change-set --change-set-name <ARN del changeset> --region eu-north-1
 
-# 4. Obtener la API key del endpoint (el id sale en los Outputs)
-aws apigateway get-api-key --api-key <ApiKeyId> --include-value --query value --output text
+# 4. Rellenar el secreto desde .env con un fichero temporal (las claves no pasan por la línea de comandos)
+set -a; source .env; set +a; umask 077
+python3 -c 'import json,os; k=["OPENAI_API_KEY","LLM_API_KEY","VT_API_KEY","ABUSEIPDB_API_KEY","THREATFOX_AUTH_KEY"]; json.dump({x: os.getenv(x, "") for x in k}, open("/tmp/secret.json", "w"))'
+aws secretsmanager put-secret-value --secret-id ioc-triage-agent/api-keys --secret-string file:///tmp/secret.json --region eu-north-1
+rm /tmp/secret.json
+
+# 5. URL y API key del endpoint (salen en los Outputs de la pila)
+aws cloudformation describe-stacks --stack-name ioc-triage-agent --region eu-north-1 --query "Stacks[0].Outputs"
+aws apigateway get-api-key --api-key <ApiKeyId> --include-value --query value --output text --region eu-north-1
+curl -X POST "<ApiUrl>" -H "x-api-key: <API key>" -d '{"indicator": "8.8.8.8"}'
 
 # Logs en directo
-sam logs -n AgentFunction --stack-name ioc-triage-agent --tail
+sam logs -n AgentFunction --stack-name ioc-triage-agent --region eu-north-1 --tail
 ```
 
 La Lambda cachea los secretos por contenedor: tras cambiar el secreto, los
@@ -145,5 +157,5 @@ de cada petición (con el plan gratuito de Groq, dentro de sus límites, cero). 
 ### Eliminar todo
 
 ```bash
-sam delete --stack-name ioc-triage-agent
+sam delete --stack-name ioc-triage-agent --region eu-north-1
 ```

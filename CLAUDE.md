@@ -1,6 +1,6 @@
 # IOC Triage Agent — contexto del proyecto
 
-> Estado a 16-12-2026. Léelo antes de tocar nada. El usuario escribe en español y quiere las respuestas en español.
+> Estado a 17-12-2026. Léelo antes de tocar nada. El usuario escribe en español y quiere las respuestas en español.
 
 ## 1. Qué es y para qué
 
@@ -24,18 +24,32 @@ Hecho y verificado:
 - `template.yaml` pasa `cfn-lint`. Paquete de la Lambda ~56 MB (límite 250 MB).
 - **Probado con `sam local start-api`** (SAM CLI 1.175 instalado, Docker OK): 200 / 400 correctos. Primera
   petición ~20 s (arranque en frío importando desde `/mnt/e`, lento en WSL), después 3-9 s. Pasos en el README.
+- **Desplegado en AWS el 17-12-2026** (pila `ioc-triage-agent`, región **eu-north-1**, Groq `openai/gpt-oss-120b`,
+  cuota 200/día). Probado el endpoint público: sin API key → 403; IPs maliciosa / limpia / sospechosa / privada → 200
+  coherentes; texto libre → 400. Arranque en frío 2,9 s; memoria usada ~171 MB de 512. Secreto relleno desde `.env`.
+- Cuenta de AWS en la **nueva experiencia** (AWS new): el usuario entra con su **AWS Builder ID** (MFA en
+  profile.aws.amazon.com); no hay usuarios IAM de consola. CLI: `aws login --region eu-north-1` → rol temporal
+  `AccountFullAccessRole` (12 h). Se rechazó el Agent Toolkit de AWS (añadiría reglas a este CLAUDE.md y un MCP con
+  permisos sin especificar). AWS CLI 2.44 instalada en `~/.local/bin`.
+- `docs/GUIA_TECNICA.md`: guía para desarrolladores que empiezan (aplicación, archivo por archivo y AWS desde cero).
 
 Pendiente (por orden):
-1. **Primer commit**: el repo tiene `git init` pero ningún commit. Solo cuando el usuario lo pida.
-2. **Despliegue en AWS**: no hecho. Falta en la máquina AWS CLI v2 (SAM CLI ya instalado).
-   Pasos en el README. Antes: alerta de AWS Budgets (p. ej. 5 €).
-3. Subir a GitHub como proyecto público de portfolio (revisar antes que no se cuela ningún secreto).
-4. Ideas, sin decidir:
+1. Commits: hay dos hechos por el usuario; los cambios posteriores, solo cuando lo pida.
+2. **Límite de tokens/min de Groq (plan gratuito)**: con varios triajes seguidos devuelve 429 y el cliente reintenta
+   (~6 s); un triaje tardó 27,8 s (timeout 28 s). Valorar `max_retries` bajo en `AsyncOpenAI` para fallar rápido con
+   502, un modelo más pequeño (`openai/gpt-oss-20b`) o el plan de pago.
+3. Alarma de CloudWatch sin notificación: añadir tema SNS con email. Revisar los límites de gasto de la cuenta.
+4. Subir a GitHub como proyecto público de portfolio (revisar antes que no se cuela ningún secreto).
+5. Ideas, sin decidir:
    - Confianza de los `suspicious` algo alta (70 con fuentes contradictorias): valorar un tope en las instrucciones.
    - Herramienta opcional `check_verithreat` contra `GET /api/v1/indicators/lookup` del Gateway de VeriThreat
      (cabecera `X-API-Key`). Solo funciona en local: VeriThreat no está desplegado públicamente, y es software
      propietario, así que no exponer en este repo nada que no sea ya público.
    - CI con GitHub Actions (tests + `cfn-lint`), como en sus otros proyectos.
+   - **Cliente Java (decidido el 16-12-2026, para después del despliegue)**: microservicio Spring Boot en un **repo
+     aparte** que recibe alertas y las enriquece llamando a `/triage` (cliente HTTP, API key, timeouts, reintentos).
+     Nunca dentro de este repo: el proyecto se queda solo en Python. Java público y demostrable va en proyectos
+     propios (p. ej. Spring Boot en AWS); VeriThreat ya tiene Java, pero es privado.
    - Entrada en jaterli.com (proyecto + post) y línea en el CV cuando esté desplegado.
 
 ## 3. Estructura
@@ -114,8 +128,8 @@ error en `.env.example`; se movió a `.env` antes de cualquier commit.
 - **Commits** solo cuando el usuario lo pida.
 - **Licencias**: la API pública de VirusTotal prohíbe el uso comercial y abuse.ch es gratis solo sin ánimo de lucro.
   Este proyecto es de demostración; no presentarlo como producto comercial.
-- **CV y textos de candidatura**: no atribuir al usuario experiencia que no esté demostrada. Tras desplegarlo puede
-  decir "OpenAI Agents SDK" y "AWS (Lambda, API Gateway, IAM, Secrets Manager, CloudWatch, SAM)" con este proyecto
-  como prueba; antes de desplegar, solo el SDK.
+- **CV y textos de candidatura**: no atribuir al usuario experiencia que no esté demostrada. Desplegado el 17-12-2026:
+  ya puede decir "OpenAI Agents SDK" y "AWS (Lambda, API Gateway, IAM, Secrets Manager, CloudWatch, SAM)" con este
+  proyecto como prueba. No exagerar: es un despliegue serverless de un proyecto personal, no años de experiencia.
 - Contexto del usuario: Full Stack, IA y Web3; proyectos en `../` (VeriThreat, isbtccheap, angotest...); web en
   `../jaterli.com` (Astro). Hasta ahora desplegaba en DigitalOcean; este es su primer proyecto en AWS.
