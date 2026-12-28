@@ -53,6 +53,7 @@ curl -s -X POST "$API_URL" -H "x-api-key: $API_KEY" \
 | Proveedor del LLM configurable (`LLM_BASE_URL`) | OpenAI por defecto; Groq, DigitalOcean u otra API compatible cambiando solo variables de entorno. El agente no depende de un proveedor. |
 | Claves en `AppContext`, no en el prompt | El modelo nunca ve las credenciales. |
 | `max_turns=6`, timeout de 28 s, cuota diaria en API Gateway | Límite de coste y latencia por petición y por día. |
+| 1 reintento y 15 s por llamada al LLM, plazo total de 25 s | Un `429` del proveedor (límite de tokens por minuto) responde `503` con `Retry-After`, y un triaje lento, `504` antes de que Lambda corte a los 28 s. |
 | IAM de mínimo privilegio | La Lambda solo puede leer su propio secreto. |
 | Logs JSON sin el indicador completo | Métricas (veredicto, latencia, tokens) consultables con Logs Insights sin volcar datos sensibles. |
 

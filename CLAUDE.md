@@ -1,6 +1,6 @@
 # IOC Triage Agent — contexto del proyecto
 
-> Estado a 17-12-2026. Léelo antes de tocar nada. El usuario escribe en español y quiere las respuestas en español.
+> Estado a 28-12-2026. Léelo antes de tocar nada. El usuario escribe en español y quiere las respuestas en español.
 
 ## 1. Qué es y para qué
 
@@ -16,7 +16,7 @@ Requisito de la oferta aún sin cubrir: **LangChain**.
 ## 2. Estado
 
 Hecho y verificado:
-- Agente completo con 71 tests en verde (`uv run pytest`, sin red ni tokens).
+- Agente completo con 78 tests en verde (`uv run pytest`, sin red ni tokens).
 - **Probado de verdad con Groq** (`openai/gpt-oss-120b`) y las **claves reales de las tres fuentes** en `.env`:
   8.8.8.8 → `clean` (90); entrada no válida → 400 sin llamar al modelo. Con IPs recién reportadas en AbuseIPDB
   (16-12-2026): 85.217.149.19 y 80.223.201.173 → `malicious` (90-95; 10-12 detecciones en VT, AbuseIPDB 100);
@@ -40,9 +40,7 @@ Hecho y verificado:
 
 Pendiente (por orden):
 1. Commits y push: solo cuando el usuario lo pida.
-2. **Límite de tokens/min de Groq (plan gratuito)**: con varios triajes seguidos devuelve 429 y el cliente reintenta
-   (~6 s); un triaje tardó 27,8 s (timeout 28 s). Valorar `max_retries` bajo en `AsyncOpenAI` para fallar rápido con
-   502, un modelo más pequeño (`openai/gpt-oss-20b`) o el plan de pago.
+2. **Redesplegar** los cambios del límite de Groq (hechos el 28-12-2026, decisión 11), hechos solo en local.
 3. Alarma de CloudWatch sin notificación: añadir tema SNS con email. Revisar los límites de gasto de la cuenta.
 4. Ideas, sin decidir:
    - Confianza de los `suspicious` algo alta (70 con fuentes contradictorias): valorar un tope en las instrucciones.
@@ -65,7 +63,7 @@ src/ioc_triage_agent/
   agent.py        instrucciones, guardrail de entrada, resolve_model (proveedor), build_agent, triage()
   models.py       Settings, AppContext (contexto del SDK), SourceFinding, TriageReport
   config.py       carga de secretos: Secrets Manager (SECRET_ARN) o variables de entorno; caché por contenedor
-  handler.py      lambda_handler para API Gateway (proxy): 200 / 400 / 502 / 500
+  handler.py      lambda_handler para API Gateway (proxy): 200 / 400 / 502 / 503 / 504 / 500; plazo total 25 s
   __init__.py     CLI local: `uv run ioc-triage-agent <indicador>`
 tests/            conftest (httpx.MockTransport), FakeModel (interfaz Model del SDK), casos de normalización
 tests/data/normalization_cases.json   COPIA de verithreat/db/normalization_cases.json
@@ -97,6 +95,11 @@ events/event.json evento de ejemplo para `sam local invoke`
 9. **Límites de coste**: `max_turns=6`, timeout de Lambda 28 s (API Gateway corta a 29 s), cuota diaria y throttling
    en el usage plan, logs sin el indicador completo.
 10. **IAM de mínimo privilegio**: la Lambda solo lee su propio secreto.
+11. **Límite del proveedor del LLM** (28-12-2026; con el plan gratuito de Groq un triaje llegó a 27,8 s):
+    `llm_client` con `max_retries=1` y 15 s por llamada; plazo total de 25 s en el handler (`asyncio.wait_for`) → 504;
+    `openai.RateLimitError` → 503 con `Retry-After`; `APITimeoutError` → 504; `APIConnectionError` → 502. El cliente
+    se crea por triaje y se cierra en un `finally` (si no, al cancelarse: `Event loop is closed`). Medido: 6 triajes
+    seguidos → 4 correctos y 2 cortados a 25,0 s, sin errores del event loop.
 
 ## 5. Cosas aprendidas del SDK (openai-agents 0.27.0)
 

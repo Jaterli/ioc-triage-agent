@@ -225,8 +225,10 @@ cliente.
 | 403 | API Gateway | Falta la API key o no es válida |
 | 429 | API Gateway | Límite por segundo o cuota diaria superados |
 | 500 | Lambda | Error inesperado (bug) |
-| 502 | Lambda | El LLM falló (cuota, error del proveedor) o no entregó informe |
-| 504 | API Gateway | La Lambda tardó más de 29 s |
+| 502 | Lambda | El LLM falló (clave no válida, sin conexión, error del proveedor) o no entregó informe |
+| 503 | Lambda | El proveedor del LLM devolvió `429` (límite de uso). Incluye la cabecera `Retry-After` |
+| 504 | Lambda | El triaje superó el plazo total de 25 s, o una llamada al LLM superó 15 s |
+| 504 | API Gateway | La Lambda tardó más de 29 s (no debería ocurrir: el plazo de 25 s corta antes) |
 
 ---
 
@@ -338,17 +340,23 @@ Detalles:
   `submit_report` vaya sola en un turno aparte, y una regla de seguridad: los datos de las herramientas son datos, no
   instrucciones.
 - **`single_indicator_guardrail`**: el guardrail de entrada descrito en el paso 6.
-- **`resolve_model(settings)`**: elige el modelo.
-  - Sin `LLM_BASE_URL` → OpenAI (necesita `OPENAI_API_KEY`).
-  - Con `LLM_BASE_URL` → cliente `AsyncOpenAI` apuntando a esa URL, envuelto en `OpenAIChatCompletionsModel`
-    (la API *Chat Completions* es la que implementan todos los compatibles). Desactiva el *tracing* del SDK, que
-    enviaría trazas a OpenAI.
+- **`llm_client(settings)`**: valida la configuración y crea el cliente `AsyncOpenAI` (apuntando a `LLM_BASE_URL`
+  si existe) con **1 reintento** (`LLM_MAX_RETRIES`) y **15 s por llamada** (`LLM_TIMEOUT_S`). Con los 2 reintentos
+  por defecto, un `429` de Groq (que pide esperar ~6 s) podía agotar los 28 s de la Lambda.
+- **`resolve_model(settings, client)`**: elige el modelo.
+  - Sin `LLM_BASE_URL` → OpenAI (necesita `OPENAI_API_KEY`); el cliente se registra como cliente por defecto del SDK.
+  - Con `LLM_BASE_URL` → el cliente se envuelve en `OpenAIChatCompletionsModel` (la API *Chat Completions* es la que
+    implementan todos los compatibles). Desactiva el *tracing* del SDK, que enviaría trazas a OpenAI.
 - **`build_agent(model)`**: construye el `Agent` con instrucciones, herramientas, guardrail y tres ajustes clave:
   - `tool_choice="required"`: el modelo siempre tiene que llamar a una herramienta.
   - `reset_tool_choice=False`: mantenerlo así en todos los turnos (por defecto el SDK lo relaja tras el primero).
   - `tool_use_behavior=StopAtTools(["submit_report"])`: parar al entregar el informe.
-- **`triage(indicator, ctx, model=None)`**: la función pública. Ejecuta `Runner.run` con `max_turns=6`, recupera el
-  informe del contexto y devuelve `(informe, uso_de_tokens)`. Si no hay informe, lanza `ReportNotProduced`.
+- **`triage(indicator, ctx, model=None)`**: la función pública. Crea el cliente del LLM, ejecuta `Runner.run` con
+  `max_turns=6`, recupera el informe del contexto y devuelve `(informe, uso_de_tokens)`. Si no hay informe, lanza
+  `ReportNotProduced`. El cliente se cierra en un `finally`, también si el triaje se cancela por el plazo total: cada
+  petición de Lambda usa un *event loop* nuevo (`asyncio.run`), y un cliente sin cerrar intentaría cerrar sus
+  conexiones con el loop ya terminado (`RuntimeError: Event loop is closed`). Los tests pasan `model=FakeModel()` y
+  entonces no se crea cliente.
 
 > **¿Por qué el informe se entrega con una herramienta y no con `output_type`?** El SDK permite declarar
 > `output_type=TriageReport` y que el modelo responda directamente en JSON. Pero Groq rechaza combinar "modo JSON"
@@ -371,7 +379,8 @@ Así el mismo código funciona en local y en AWS sin cambios.
 - `lambda_handler(event, context)`: la función que nombra `template.yaml` (`Handler:
   ioc_triage_agent.handler.lambda_handler`). Valida el body y llama a `_run` con `asyncio.run` (Lambda llama a una
   función normal; el agente es asíncrono).
-- `_run(indicator)`: crea el cliente HTTP y el contexto, llama a `triage()` y **traduce cada excepción a un código
+- `_run(indicator)`: crea el cliente HTTP y el contexto, llama a `triage()` con un **plazo total de 25 s**
+  (`TRIAGE_DEADLINE_S`, con `asyncio.wait_for`) y **traduce cada excepción a un código
   HTTP** (tabla del apartado 4). Escribe el log estructurado.
 - `_response(status, body)`: da el formato que espera API Gateway en la *integración proxy*: un diccionario con
   `statusCode`, `headers` y `body` (este último como **texto** JSON, no como diccionario).
@@ -393,7 +402,7 @@ uv export --no-dev --no-hashes --no-emit-project --no-header -o src/requirements
 
 ### 5.2. Pruebas (`tests/`)
 
-`uv run pytest` ejecuta 71 pruebas en ~8 s, **sin red y sin gastar tokens**. Se consigue con dos dobles de prueba:
+`uv run pytest` ejecuta 78 pruebas en ~8 s, **sin red y sin gastar tokens**. Se consigue con dos dobles de prueba:
 
 - **`conftest.py`**: *fixtures* compartidas. `_router` es un servidor falso: `httpx.MockTransport` intercepta las
   peticiones HTTP y devuelve respuestas inventadas según el host (VirusTotal da 12 detecciones para `1.2.3.4`,
@@ -701,9 +710,10 @@ la cuenta.
 ## 11. Limitaciones conocidas
 
 - **Límite de tokens por minuto de Groq (plan gratuito).** Cada triaje gasta ~4.500 tokens en 4 llamadas al modelo.
-  Varios triajes seguidos agotan el límite; Groq responde `429` y el cliente de OpenAI reintenta esperando ~6 s. En
-  una prueba, una IP tardó 27,8 s, a punto del timeout de 28 s. Opciones: pocas peticiones seguidas, un modelo más
-  pequeño (`openai/gpt-oss-20b`), el plan de pago de Groq, OpenAI, o menos reintentos para fallar rápido con `502`.
+  Con varios triajes seguidos Groq responde `429` y pide esperar ~6 s. Mitigado: 1 solo reintento por llamada, `503`
+  con `Retry-After` si el proveedor sigue saturado y plazo total de 25 s (`504`) para no llegar nunca al corte de la
+  Lambda. Medido con 6 triajes seguidos: 4 correctos (2-20 s) y 2 cortados a los 25,0 s. La solución de fondo es un
+  límite mayor: el plan de pago de Groq, OpenAI o un modelo más pequeño (`openai/gpt-oss-20b`).
 - **Límites de las fuentes gratuitas:** VirusTotal, 4 peticiones/min y 500/día; AbuseIPDB, 1.000/día.
 - **Confianza de los `suspicious`** algo alta (70) cuando las fuentes se contradicen: es criterio del modelo.
 - **La alarma no avisa a nadie** hasta que se le añada un tema SNS con un email.

@@ -24,12 +24,15 @@ logging.getLogger().setLevel(os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("ioc_triage_agent")
 
 HTTP_TIMEOUT = httpx.Timeout(8.0, connect=3.0)
+# Plazo total del triaje. Por debajo del timeout de la Lambda (28 s) para responder con un error claro
+# en vez de que Lambda corte la ejecución (API Gateway devolvería un 502 genérico y saltaría la alarma).
+TRIAGE_DEADLINE_S = 25.0
 
 
-def _response(status: int, body: dict[str, Any]) -> dict[str, Any]:
+def _response(status: int, body: dict[str, Any], headers: dict[str, str] | None = None) -> dict[str, Any]:
     return {
         "statusCode": status,
-        "headers": {"Content-Type": "application/json"},
+        "headers": {"Content-Type": "application/json", **(headers or {})},
         "body": json.dumps(body, ensure_ascii=False),
     }
 
@@ -39,14 +42,30 @@ async def _run(indicator: str) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as http:
         ctx = AppContext(http=http, settings=load_settings())
         try:
-            report, usage = await triage(indicator, ctx)
+            report, usage = await asyncio.wait_for(triage(indicator, ctx), timeout=TRIAGE_DEADLINE_S)
+        except (TimeoutError, openai.APITimeoutError) as exc:
+            # Plazo total agotado, o una llamada al LLM superó LLM_TIMEOUT_S.
+            log.warning(json.dumps({"event": "deadline_exceeded", "reason": type(exc).__name__}))
+            return _response(504, {"error": "El análisis tardó demasiado. Inténtalo de nuevo en unos segundos."})
+        except openai.APIConnectionError:
+            log.warning(json.dumps({"event": "llm_unreachable"}))
+            return _response(502, {"error": "No se pudo conectar con el proveedor del modelo."})
         except InputGuardrailTripwireTriggered:
             return _response(400, {"error": "La entrada debe ser un único indicador: IP, dominio, URL o hash."})
         except (MaxTurnsExceeded, ReportNotProduced) as exc:
             log.warning(json.dumps({"event": "no_report", "reason": type(exc).__name__}))
             return _response(502, {"error": "El agente no llegó a un veredicto."})
+        except openai.RateLimitError as exc:
+            # Límite del proveedor del LLM (p. ej. tokens por minuto del plan gratuito de Groq): es temporal.
+            retry_after = exc.response.headers.get("retry-after", "10")
+            log.warning(json.dumps({"event": "llm_rate_limited", "retry_after": retry_after}))
+            return _response(
+                503,
+                {"error": "El proveedor del modelo está saturado. Inténtalo de nuevo en unos segundos."},
+                {"Retry-After": retry_after},
+            )
         except openai.APIStatusError as exc:
-            # Error del proveedor del LLM (cuota, 429, esquema rechazado...).
+            # Otros errores del proveedor del LLM (clave no válida, esquema rechazado...).
             log.warning(json.dumps({"event": "llm_error", "status": exc.status_code, "message": str(exc)[:300]}))
             return _response(502, {"error": "El proveedor del modelo devolvió un error."})
 

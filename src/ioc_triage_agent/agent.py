@@ -14,6 +14,7 @@ from agents import (
     RunContextWrapper,
     Runner,
     input_guardrail,
+    set_default_openai_client,
     set_tracing_disabled,
 )
 from agents.agent import StopAtTools
@@ -29,6 +30,10 @@ class ReportNotProduced(Exception):
 
 MAX_INPUT_CHARS = 2048
 MAX_TURNS = 6
+# Cliente del LLM. Un triaje son ~4 llamadas y la Lambda corta a los 28 s: con los 2 reintentos por defecto,
+# un 429 del plan gratuito de Groq (que pide esperar ~6 s) llegó a dejar un triaje en 27,8 s.
+LLM_MAX_RETRIES = 1
+LLM_TIMEOUT_S = 15.0
 
 INSTRUCTIONS = """\
 Eres un analista de ciberseguridad (SOC nivel 1) que hace triaje de indicadores
@@ -75,21 +80,39 @@ async def single_indicator_guardrail(
     )
 
 
-def resolve_model(settings: Settings) -> str | Model | None:
+def llm_client(settings: Settings) -> AsyncOpenAI:
+    """Cliente del LLM con pocos reintentos y timeout por llamada. Valida antes la configuración.
+
+    Se crea uno por triaje y se cierra al terminar: su pool de conexiones pertenece al event loop de
+    esa invocación (asyncio.run crea uno nuevo en cada petición de Lambda).
+    """
+    if not settings.llm_base_url:
+        if not os.getenv("OPENAI_API_KEY"):
+            raise ValueError("Falta OPENAI_API_KEY (o LLM_BASE_URL + LLM_API_KEY + MODEL).")
+        return AsyncOpenAI(max_retries=LLM_MAX_RETRIES, timeout=LLM_TIMEOUT_S)
+    if not settings.model:
+        raise ValueError("Con LLM_BASE_URL hay que indicar MODEL (p. ej. openai/gpt-oss-120b).")
+    return AsyncOpenAI(
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key,
+        max_retries=LLM_MAX_RETRIES,
+        timeout=LLM_TIMEOUT_S,
+    )
+
+
+def resolve_model(settings: Settings, client: AsyncOpenAI | None = None) -> str | Model | None:
     """OpenAI por defecto; cualquier API compatible (Groq, DigitalOcean...) si hay LLM_BASE_URL.
 
     Los proveedores compatibles se usan vía Chat Completions, que es la API que
     todos implementan. El tracing del SDK envía las trazas a OpenAI, así que se
     desactiva cuando no se usa OpenAI.
     """
+    client = client or llm_client(settings)
     if not settings.llm_base_url:
-        if not os.getenv("OPENAI_API_KEY"):
-            raise ValueError("Falta OPENAI_API_KEY (o LLM_BASE_URL + LLM_API_KEY + MODEL).")
+        # Con OpenAI el SDK crea el modelo a partir del nombre y usa su cliente por defecto.
+        set_default_openai_client(client)
         return settings.model or None
-    if not settings.model:
-        raise ValueError("Con LLM_BASE_URL hay que indicar MODEL (p. ej. openai/gpt-oss-120b).")
     set_tracing_disabled(True)
-    client = AsyncOpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key)
     return OpenAIChatCompletionsModel(model=settings.model, openai_client=client)
 
 
@@ -113,13 +136,23 @@ async def triage(
     indicator: str, ctx: AppContext, model: str | Model | None = None
 ) -> tuple[TriageReport, dict[str, int]]:
     """Ejecuta el agente. Lanza InputGuardrailTripwireTriggered si la entrada no es válida."""
-    result = await Runner.run(
-        build_agent(model if model is not None else resolve_model(ctx.settings)),
-        # El modelo recibe el valor ya normalizado (el guardrail garantiza que lo es).
-        n[1] if (n := normalize(indicator)) else indicator,
-        context=ctx,
-        max_turns=MAX_TURNS,
-    )
+    client = None
+    if model is None:
+        client = llm_client(ctx.settings)
+        model = resolve_model(ctx.settings, client)
+    try:
+        result = await Runner.run(
+            build_agent(model),
+            # El modelo recibe el valor ya normalizado (el guardrail garantiza que lo es).
+            n[1] if (n := normalize(indicator)) else indicator,
+            context=ctx,
+            max_turns=MAX_TURNS,
+        )
+    finally:
+        # También si el triaje se cancela por el plazo total: si no, sus conexiones intentan
+        # cerrarse cuando el event loop ya no existe ("Event loop is closed").
+        if client is not None:
+            await client.close()
     usage = result.context_wrapper.usage
     if ctx.report is None:
         raise ReportNotProduced(str(result.final_output)[:300])

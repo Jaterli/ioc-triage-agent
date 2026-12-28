@@ -76,6 +76,9 @@ def test_resolve_model_compatible_provider():
     m = resolve_model(Settings(model="openai/gpt-oss-120b",
                                llm_base_url="https://api.groq.com/openai/v1", llm_api_key="gsk_x"))
     assert isinstance(m, OpenAIChatCompletionsModel)
+    # Pocos reintentos y timeout por llamada: un 429 de Groq no debe agotar los 28 s de la Lambda.
+    assert m._client.max_retries == 1
+    assert m._client.timeout == 15.0
 
 
 def test_resolve_model_requires_model_name():
@@ -110,3 +113,41 @@ async def test_text_answer_without_report_is_rejected(ctx):
 
     with pytest.raises(ReportNotProduced):
         await triage("1.2.3.4", ctx, model=TextModel())
+
+
+class _TrackedClient:
+    """Sustituye al AsyncOpenAI de llm_client para comprobar que se cierra."""
+
+    def __init__(self):
+        self.closed = False
+
+    async def close(self):
+        self.closed = True
+
+
+async def test_llm_client_is_closed_after_triage(ctx, monkeypatch):
+    import ioc_triage_agent.agent as agent_module
+
+    client = _TrackedClient()
+    monkeypatch.setattr(agent_module, "llm_client", lambda settings: client)
+    monkeypatch.setattr(agent_module, "resolve_model", lambda settings, c: FakeModel())
+    report, _ = await triage("1.2.3.4", ctx)
+    assert report.verdict == "malicious"
+    assert client.closed
+
+
+async def test_llm_client_is_closed_when_deadline_cancels_triage(ctx, monkeypatch):
+    import asyncio
+
+    import ioc_triage_agent.agent as agent_module
+
+    class SlowModel(FakeModel):
+        async def get_response(self, *a, **k):
+            await asyncio.sleep(5)
+
+    client = _TrackedClient()
+    monkeypatch.setattr(agent_module, "llm_client", lambda settings: client)
+    monkeypatch.setattr(agent_module, "resolve_model", lambda settings, c: SlowModel())
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(triage("1.2.3.4", ctx), timeout=0.05)
+    assert client.closed  # sin esto: "Event loop is closed" al recoger sus conexiones
