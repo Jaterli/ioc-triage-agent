@@ -1,0 +1,56 @@
+name: CI
+
+# Tests, validación de la plantilla de AWS y dependencias de la Lambda en cada push y pull request.
+# No necesita secretos: los tests usan un modelo y unas APIs falsos (sin red ni tokens).
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch: # permite lanzarlo a mano desde la pestaña Actions
+
+permissions:
+  contents: read
+
+# Un push nuevo en la misma rama cancela la ejecución anterior, que ya no importa
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # uv instala el Python de .python-version (3.13, el mismo que el runtime de Lambda).
+      # setup-uv no publica etiqueta de versión mayor (v10): se fija la versión completa.
+      # La caché de uv está activada por defecto en los runners de GitHub.
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      # --locked: falla si uv.lock no corresponde a pyproject.toml
+      - run: uv sync --locked
+
+      - name: Ejecutar tests
+        run: uv run pytest -v
+
+      # La Lambda se empaqueta con src/requirements.txt, que se genera desde uv.lock.
+      # Si alguien cambia una dependencia y olvida regenerarlo, se desplegarían versiones antiguas.
+      - name: Comprobar que src/requirements.txt está al día
+        run: |
+          uv export --no-dev --no-hashes --no-emit-project --no-header -o src/requirements.txt
+          git diff --exit-code src/requirements.txt || {
+            echo "::error file=src/requirements.txt::Desactualizado. Regenéralo con: uv export --no-dev --no-hashes --no-emit-project --no-header -o src/requirements.txt"
+            exit 1
+          }
+
+  template:
+    name: Plantilla de AWS
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - name: Validar template.yaml con cfn-lint
+        run: uvx cfn-lint template.yaml

@@ -1,5 +1,7 @@
 # IOC Triage Agent
 
+[![CI](https://github.com/Jaterli/ioc-triage-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Jaterli/ioc-triage-agent/actions/workflows/ci.yml)
+
 Agente de IA que hace el triaje de un indicador de compromiso (IP, dominio, URL o hash):
 consulta VirusTotal, AbuseIPDB y ThreatFox y devuelve un veredicto estructurado con
 nivel de confianza y acciones recomendadas.

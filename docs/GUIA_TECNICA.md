@@ -246,6 +246,7 @@ ioc-triage-agent/
 │   └── requirements.txt         dependencias para empaquetar la Lambda
 ├── tests/                       pruebas automáticas (sin red ni tokens)
 ├── events/event.json            evento de ejemplo para probar la Lambda en local
+├── .github/workflows/ci.yml     integración continua en GitHub Actions
 ├── docs/GUIA_TECNICA.md         este documento
 ├── template.yaml                infraestructura de AWS (SAM)
 ├── pyproject.toml / uv.lock     proyecto Python y versiones exactas de dependencias
@@ -462,6 +463,7 @@ key, no su valor) y `SecretArn`.
 | `.gitignore` | Excluye `.env`, `env.json`, `.venv/`, cachés, `.aws-sam/` y `samconfig.toml` | Sí |
 | `README.md` | Presentación para quien llega al repositorio: qué es, decisiones, cómo ejecutarlo y desplegarlo | Sí |
 | `CLAUDE.md` | Estado del proyecto, decisiones y reglas para el asistente de IA que ayuda a desarrollarlo | Sí |
+| `.github/workflows/ci.yml` | **Integración continua**: en cada push a `master` y en cada pull request, GitHub ejecuta en una máquina limpia los tests, comprueba que `src/requirements.txt` coincide con `uv.lock` y valida `template.yaml` con `cfn-lint`. No necesita secretos. El resultado aparece en la pestaña *Actions* del repositorio y en la insignia del README | Sí |
 | `.aws-sam/` | Carpeta que genera `sam build` con el paquete listo para subir. Se regenera; no se edita | No |
 | `.venv/` | Entorno virtual de Python que crea `uv sync` | No |
 

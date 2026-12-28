@@ -31,21 +31,25 @@ Hecho y verificado:
   profile.aws.amazon.com); no hay usuarios IAM de consola. CLI: `aws login --region eu-north-1` → rol temporal
   `AccountFullAccessRole` (12 h). Se rechazó el Agent Toolkit de AWS (añadiría reglas a este CLAUDE.md y un MCP con
   permisos sin especificar). AWS CLI 2.44 instalada en `~/.local/bin`.
+- **Publicado en GitHub** (repo público `Jaterli/ioc-triage-agent`, rama `master`). Autor de los commits:
+  `Jaterli <jaterli.dev@gmail.com>` (configurado solo en este repo; el historial se reescribió el 17-12-2026 para
+  quitar el email antiguo). Revisados ficheros e historial: sin secretos.
+- **CI** (`.github/workflows/ci.yml`): `pytest` + `src/requirements.txt` al día con `uv.lock` + `cfn-lint`, en cada
+  push a `master` y en los pull requests. Sin secretos. `setup-uv` se fija a versión completa (no publica `v10`).
 - `docs/GUIA_TECNICA.md`: guía para desarrolladores que empiezan (aplicación, archivo por archivo y AWS desde cero).
 
 Pendiente (por orden):
-1. Commits: hay dos hechos por el usuario; los cambios posteriores, solo cuando lo pida.
+1. Commits y push: solo cuando el usuario lo pida.
 2. **Límite de tokens/min de Groq (plan gratuito)**: con varios triajes seguidos devuelve 429 y el cliente reintenta
    (~6 s); un triaje tardó 27,8 s (timeout 28 s). Valorar `max_retries` bajo en `AsyncOpenAI` para fallar rápido con
    502, un modelo más pequeño (`openai/gpt-oss-20b`) o el plan de pago.
 3. Alarma de CloudWatch sin notificación: añadir tema SNS con email. Revisar los límites de gasto de la cuenta.
-4. Subir a GitHub como proyecto público de portfolio (revisar antes que no se cuela ningún secreto).
-5. Ideas, sin decidir:
+4. Ideas, sin decidir:
    - Confianza de los `suspicious` algo alta (70 con fuentes contradictorias): valorar un tope en las instrucciones.
    - Herramienta opcional `check_verithreat` contra `GET /api/v1/indicators/lookup` del Gateway de VeriThreat
      (cabecera `X-API-Key`). Solo funciona en local: VeriThreat no está desplegado públicamente, y es software
      propietario, así que no exponer en este repo nada que no sea ya público.
-   - CI con GitHub Actions (tests + `cfn-lint`), como en sus otros proyectos.
+   - CD: desplegar desde GitHub Actions con OIDC (sin claves de AWS en GitHub) cuando la CI pase.
    - **Cliente Java (decidido el 16-12-2026, para después del despliegue)**: microservicio Spring Boot en un **repo
      aparte** que recibe alertas y las enriquece llamando a `/triage` (cliente HTTP, API key, timeouts, reintentos).
      Nunca dentro de este repo: el proyecto se queda solo en Python. Java público y demostrable va en proyectos
