@@ -1,6 +1,6 @@
 # IOC Triage Agent
 
-[![CI](https://github.com/Jaterli/ioc-triage-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Jaterli/ioc-triage-agent/actions/workflows/ci.yml)
+[![CI/CD](https://github.com/Jaterli/ioc-triage-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Jaterli/ioc-triage-agent/actions/workflows/ci.yml)
 
 Agente de IA que hace el triaje de un indicador de compromiso (IP, dominio, URL o hash):
 consulta VirusTotal, AbuseIPDB y ThreatFox y devuelve un veredicto estructurado con
@@ -151,6 +151,44 @@ sam logs -n AgentFunction --stack-name ioc-triage-agent --region eu-north-1 --ta
 La Lambda cachea los secretos por contenedor: tras cambiar el secreto, los
 contenedores nuevos leen el valor actualizado (o fuerza un redespliegue).
 
+### Despliegue continuo (GitHub Actions + OIDC)
+
+Cada push a `master` que pasa los tests despliega en AWS, **sin claves de AWS guardadas en GitHub**:
+
+1. **`plan`**: construye, sube el paquete y crea un changeset. La tabla de cambios aparece en el resumen del job. Si
+   no hay cambios (p. ej. solo documentación), lo borra y termina.
+2. **`deploy`**: espera la aprobación manual del environment `production` (*Review deployments*), ejecuta el changeset
+   y comprueba que el endpoint responde `403` sin API key.
+
+Cada job cambia un token OIDC firmado por GitHub por credenciales temporales (1 h) de un rol distinto:
+
+| Rol | Quién lo asume | Qué puede hacer |
+|---|---|---|
+| `github-ioc-triage-plan` | Workflows de `master` de este repositorio | Subir a S3 y **crear** changesets |
+| `github-ioc-triage-deploy` | Solo el environment `production` (con aprobación) | **Ejecutar** changesets |
+| `cfn-ioc-triage-exec` | Solo CloudFormation (rol de servicio de la pila) | Crear y cambiar recursos con prefijo `ioc-triage-agent-` |
+
+Los roles están en [deploy/github-oidc.yaml](deploy/github-oidc.yaml), en una pila aparte (la aplicación no crea los
+roles que la despliegan). Configuración, una sola vez:
+
+```bash
+aws cloudformation deploy --stack-name ioc-triage-agent-cd --region eu-north-1 \
+  --template-file deploy/github-oidc.yaml --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides SamBucket=<bucket de SAM> GitHubRepo=<propietario>@<id>/<repo>@<id>
+aws cloudformation describe-stacks --stack-name ioc-triage-agent-cd --region eu-north-1 --query "Stacks[0].Outputs"
+```
+
+En GitHub: environment `production` con revisor obligatorio y solo la rama `master`; secretos del repositorio
+`AWS_PLAN_ROLE_ARN`, `CFN_EXEC_ROLE_ARN`, `SAM_BUCKET` y `ALARM_EMAIL`, y secreto del environment `AWS_DEPLOY_ROLE_ARN`.
+
+> El `sub` del token OIDC lleva los IDs numéricos del propietario y del repositorio
+> (`repo:Jaterli@133173069/ioc-triage-agent@1515639941:ref:refs/heads/master`); salen de
+> `https://api.github.com/repos/<propietario>/<repo>`. Con el formato antiguo (`repo:Jaterli/ioc-triage-agent:...`)
+> AWS responde `Not authorized to perform sts:AssumeRoleWithWebIdentity`.
+
+Desde el primer despliegue continuo, la pila usa siempre el rol de servicio, también al desplegar a mano. Un tipo de
+recurso nuevo en `template.yaml` (p. ej. DynamoDB) exige ampliar antes `cfn-ioc-triage-exec`.
+
 ### Claves de las fuentes (gratuitas)
 
 * VirusTotal: cuenta gratuita, 4 peticiones/min y 500/día.
@@ -176,4 +214,6 @@ de cada petición (con el plan gratuito de Groq, dentro de sus límites, cero). 
 
 ```bash
 sam delete --stack-name ioc-triage-agent --region eu-north-1
+aws cloudformation delete-stack --stack-name ioc-triage-agent-cd --region eu-north-1   # roles del despliegue continuo
+aws budgets delete-budget --account-id <id de la cuenta> --budget-name ioc-triage-agent-monthly --region us-east-1
 ```

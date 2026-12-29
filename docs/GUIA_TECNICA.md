@@ -248,7 +248,8 @@ ioc-triage-agent/
 │   └── requirements.txt         dependencias para empaquetar la Lambda
 ├── tests/                       pruebas automáticas (sin red ni tokens)
 ├── events/event.json            evento de ejemplo para probar la Lambda en local
-├── .github/workflows/ci.yml     integración continua en GitHub Actions
+├── .github/workflows/ci.yml     integración y despliegue continuos en GitHub Actions
+├── deploy/github-oidc.yaml      roles de AWS para desplegar desde GitHub (OIDC)
 ├── docs/GUIA_TECNICA.md         este documento
 ├── template.yaml                infraestructura de AWS (SAM)
 ├── pyproject.toml / uv.lock     proyecto Python y versiones exactas de dependencias
@@ -476,7 +477,8 @@ key, no su valor) y `SecretArn`.
 | `.gitignore` | Excluye `.env`, `env.json`, `.venv/`, cachés, `.aws-sam/` y `samconfig.toml` | Sí |
 | `README.md` | Presentación para quien llega al repositorio: qué es, decisiones, cómo ejecutarlo y desplegarlo | Sí |
 | `CLAUDE.md` | Estado del proyecto, decisiones y reglas para el asistente de IA que ayuda a desarrollarlo | Sí |
-| `.github/workflows/ci.yml` | **Integración continua**: en cada push a `master` y en cada pull request, GitHub ejecuta en una máquina limpia los tests, comprueba que `src/requirements.txt` coincide con `uv.lock` y valida `template.yaml` con `cfn-lint`. No necesita secretos. El resultado aparece en la pestaña *Actions* del repositorio y en la insignia del README | Sí |
+| `.github/workflows/ci.yml` | **Integración continua**: en cada push a `master` y en cada pull request, GitHub ejecuta en una máquina limpia los tests, comprueba que `src/requirements.txt` coincide con `uv.lock` y valida `template.yaml` con `cfn-lint`. Los tests no necesitan secretos. En cada push a `master`, además, **despliegue continuo**: crea un changeset y lo ejecuta tras tu aprobación (apartado 7). El resultado aparece en la pestaña *Actions* del repositorio y en la insignia del README | Sí |
+| `deploy/github-oidc.yaml` | Plantilla de CloudFormation (sin SAM) de la pila `ioc-triage-agent-cd`: el proveedor OIDC de GitHub y los tres roles del despliegue continuo. Se despliega a mano una sola vez | Sí |
 | `.aws-sam/` | Carpeta que genera `sam build` con el paquete listo para subir. Se regenera; no se edita | No |
 | `.venv/` | Entorno virtual de Python que crea `uv sync` | No |
 
@@ -507,6 +509,10 @@ permite explícitamente.
     sola; para desplegar conviene una sesión reciente (ver el apartado 7).
   - **La Lambda**: tiene su propio rol (`AgentFunctionRole`) con dos permisos: escribir logs y leer **su** secreto.
     Si el código intentara leer otro secreto o borrar algo, AWS lo denegaría. Es el **principio de mínimo privilegio**.
+  - **GitHub Actions**: asume dos roles (uno para crear changesets y otro para ejecutarlos) presentando un token OIDC,
+    sin claves guardadas. Y CloudFormation, al desplegar, usa un **rol de servicio** propio. Ver el apartado 7.
+- **Política de confianza**: parte de cada rol que dice **quién** puede asumirlo (un servicio como
+  `lambda.amazonaws.com`, o un proveedor de identidad como GitHub con condiciones sobre su token).
 
 ### 6.3. Lambda
 
@@ -597,6 +603,7 @@ Herramienta de línea de comandos sobre CloudFormation para aplicaciones serverl
                           sam deploy ...                     (revisar el changeset)
  5. Secreto               aws secretsmanager put-secret-value ...   (solo la primera vez o al cambiar claves)
  6. Prueba en AWS         curl con la API key
+ 7. Desde entonces        git push a master + "Approve" en GitHub    (despliegue continuo, ver más abajo)
 ```
 
 ### Primer despliegue (lo que se hizo)
@@ -670,10 +677,66 @@ KEY=$(aws apigateway get-api-key --api-key "$KEY_ID" --include-value --query val
 curl -X POST "$URL" -H "x-api-key: $KEY" -d '{"indicator": "8.8.8.8"}'
 ```
 
+### Despliegue continuo desde GitHub (OIDC)
+
+Desde el 29-12-2026 el camino normal para desplegar es **hacer push a `master` y aprobar**. El workflow
+`.github/workflows/ci.yml` repite en GitHub lo que hacías a mano:
+
+```
+push a master ─▶ tests + cfn-lint ─▶ plan: sam build + sam package + create-change-set ─▶ tabla en el resumen
+                                         │ (sin cambios → borra el changeset y termina)
+                                         ▼
+                        deploy: espera "Approve" en el environment production
+                                ─▶ execute-change-set ─▶ curl sin API key debe dar 403
+```
+
+**El problema que resuelve OIDC.** GitHub necesita identificarse ante AWS. Lo antiguo era crear un usuario IAM con
+claves de acceso y guardarlas como secretos en GitHub: no caducan y, si se filtran, dan acceso a la cuenta. Con
+**OIDC** (*OpenID Connect*) no hay claves:
+
+1. En AWS se registra a GitHub como **proveedor de identidad** (`token.actions.githubusercontent.com`).
+2. En cada ejecución, GitHub emite un **token firmado** que dice "soy un workflow del repo X, en la rama Y" (o "en el
+   environment Z"). Para pedirlo, el job necesita `permissions: id-token: write`.
+3. `aws-actions/configure-aws-credentials` envía el token a STS (`AssumeRoleWithWebIdentity`). AWS comprueba la firma y
+   la **política de confianza** del rol (las condiciones sobre `aud` y `sub` del token) y devuelve credenciales de 1 h.
+
+**Tres roles, cada uno con lo justo** (`deploy/github-oidc.yaml`, pila `ioc-triage-agent-cd`):
+
+- `github-ioc-triage-plan`: confía solo en `repo:...:ref:refs/heads/master`. Sube el paquete al bucket de SAM y
+  **crea** changesets. No puede ejecutarlos: un workflow comprometido en `master` no puede cambiar la infraestructura.
+- `github-ioc-triage-deploy`: confía solo en `repo:...:environment:production`, y ese environment exige tu aprobación
+  en GitHub antes de arrancar el job. Solo **ejecuta** changesets ya creados.
+- `cfn-ioc-triage-exec`: **rol de servicio** de la pila. Ni GitHub ni el changeset tocan recursos directamente: le
+  piden a CloudFormation que lo haga con este rol (`--role-arn`), que solo puede crear y cambiar recursos con el
+  prefijo `ioc-triage-agent-` (ni sus propios permisos ni los de los roles de GitHub). Para "pasárselo" a
+  CloudFormation hace falta `iam:PassRole` sobre él, limitado a `cloudformation.amazonaws.com`.
+
+Una vez que una pila tiene rol de servicio, **todas** sus actualizaciones lo usan, también las que lances a mano. Si
+añades un tipo de recurso nuevo al template, primero hay que ampliar `cfn-ioc-triage-exec`.
+
+**Logs públicos.** El repositorio es público y sus logs de Actions también. Los ARN van como secretos (GitHub los
+enmascara), `mask-aws-account-id: true` oculta el ID de la cuenta y la URL de la API se enmascara con `::add-mask::`.
+
+**Lo que se aprendió al montarlo:**
+
+- **Formato del `sub`.** GitHub incluye los IDs numéricos inmutables:
+  `repo:Jaterli@133173069/ioc-triage-agent@1515639941:ref:refs/heads/master`. La condición con el formato antiguo
+  (`repo:Jaterli/ioc-triage-agent:...`) daba `Not authorized to perform sts:AssumeRoleWithWebIdentity`. El `sub` real
+  se vio en CloudTrail (evento `AssumeRoleWithWebIdentity`, campo `principalId`). Ventaja: un repo borrado y vuelto a
+  crear con el mismo nombre no hereda el acceso.
+- **La transformación de SAM y el rol de servicio.** Con rol de servicio, CloudFormation expande
+  `AWS::Serverless-2016-10-31` con ese rol: necesita `cloudformation:CreateChangeSet` sobre
+  `arn:aws:cloudformation:<región>:aws:transform/Serverless-2016-10-31`, no solo quien crea el changeset.
+- **El simulador de IAM y las SCP.** `aws iam simulate-principal-policy` incluye las SCP de la organización. La cuenta
+  está en una organización gestionada por AWS que limita regiones: sin la clave de contexto
+  `aws:RequestedRegion=eu-north-1` todo sale `explicitDeny`, aunque en la realidad esté permitido.
+
 ### Actualizar tras cambiar el código
 
-Lo mismo que el despliegue: `sam build --use-container` y `sam deploy` con los mismos parámetros. CloudFormation
-solo cambia lo necesario (normalmente, solo el código de la Lambda). El secreto no se toca.
+Lo normal: push a `master` y aprobar el despliegue en GitHub. A mano sigue funcionando lo mismo que el primer
+despliegue (`sam build --use-container` y `sam deploy` con los mismos parámetros); CloudFormation usará igualmente el
+rol de servicio de la pila. En ambos casos solo cambia lo necesario (normalmente, el código de la Lambda) y el secreto
+no se toca.
 
 ---
 
@@ -694,8 +757,10 @@ aws lambda put-function-concurrency --function-name ioc-triage-agent-agent --res
 # ...y volver a encenderla
 aws lambda delete-function-concurrency --function-name ioc-triage-agent-agent --region eu-north-1
 
-# Borrar TODO lo del proyecto
+# Borrar TODO lo del proyecto (antes la aplicación: su pila usa el rol de servicio de la pila -cd)
 sam delete --stack-name ioc-triage-agent --region eu-north-1
+aws cloudformation delete-stack --stack-name ioc-triage-agent-cd --region eu-north-1
+aws budgets delete-budget --account-id <id de la cuenta> --budget-name ioc-triage-agent-monthly --region us-east-1
 ```
 
 Al borrar la pila, el secreto puede quedar un tiempo "pendiente de borrado" en Secrets Manager en lugar de
@@ -720,6 +785,7 @@ es el mejor punto de partida para explorar. Recuerda seleccionar la región **eu
 | Fuga de datos de la red interna | Las IP privadas o reservadas nunca se envían a terceros |
 | Datos sensibles en los logs | El log no incluye el indicador consultado |
 | Credenciales de AWS robadas del portátil | `aws login` da credenciales temporales (12 h); no hay claves de acceso permanentes |
+| Claves de AWS filtradas desde GitHub | No hay: OIDC con credenciales de 1 h. El rol de `master` solo crea changesets; ejecutarlos exige el environment `production` con aprobación manual; CloudFormation actúa con un rol de servicio limitado a los recursos de la aplicación |
 
 ---
 
@@ -781,8 +847,10 @@ VirusTotal y la suscripción de abuse.ch, o sustituir esas fuentes.
 | **Lambda** | Servicio de AWS que ejecuta funciones bajo demanda |
 | **LLM** | Modelo de lenguaje grande |
 | **Mínimo privilegio** | Dar a cada componente solo los permisos que necesita |
+| **OIDC** | *OpenID Connect*: estándar con el que un servicio (GitHub) emite tokens firmados que otro (AWS) acepta como identidad, sin claves compartidas |
 | **Prompt injection** | Texto que intenta que un LLM ignore sus instrucciones |
 | **Región** | Zona geográfica de AWS donde viven los recursos |
+| **Rol de servicio** | Rol que un servicio de AWS (aquí CloudFormation) asume para actuar; limita lo que puede hacer quien lo invoca |
 | **Rol IAM** | Identidad con permisos que se asume temporalmente |
 | **SAM** | Extensión de CloudFormation para serverless, y su CLI |
 | **Secrets Manager** | Almacén cifrado de secretos de AWS |

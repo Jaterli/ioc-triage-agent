@@ -50,6 +50,16 @@ Hecho y verificado:
   fallo de arranque: el handler captura las excepciones) y `5XXError` de la API (≥3 en 5 min). Presupuesto
   `ioc-triage-agent-monthly` de 5 USD/mes creado **con la CLI**, no en la plantilla: CloudFormation no admite
   `AWS::Budgets::Budget` en eu-north-1. Avisos al 80 % real y 100 % previsto. AWS no permite topes de gasto.
+- **CD con OIDC (29-12-2026, funcionando)**: en cada push a `master`, tras los tests, el job `plan` crea un changeset
+  (tabla en el resumen; sin cambios → lo borra) y `deploy` lo ejecuta tras aprobar el environment `production` y
+  comprueba 403 sin API key. Roles en `deploy/github-oidc.yaml` (pila `ioc-triage-agent-cd`): `github-ioc-triage-plan`
+  (solo crea changesets, `sub` de `master`), `github-ioc-triage-deploy` (solo los ejecuta, `sub` del environment) y
+  `cfn-ioc-triage-exec` (rol de servicio de la pila: recursos `ioc-triage-agent-*`). Secretos en GitHub:
+  `AWS_PLAN_ROLE_ARN`, `CFN_EXEC_ROLE_ARN`, `SAM_BUCKET`, `ALARM_EMAIL` y, en el environment, `AWS_DEPLOY_ROLE_ARN`.
+  Aprendido: el `sub` lleva IDs (`repo:Jaterli@133173069/ioc-triage-agent@1515639941:...`); el rol de servicio necesita
+  `CreateChangeSet` sobre la transformación de SAM; el simulador de IAM da `explicitDeny` por la SCP de regiones si no
+  se pasa `aws:RequestedRegion`. El paquete de GitHub sale idéntico al local: un push de solo docs no despliega nada.
+  `gh` no está instalado y la terminal de Claude no tiene credenciales de GitHub: los push los hace el usuario.
 - `docs/GUIA_TECNICA.md`: guía para desarrolladores que empiezan (aplicación, archivo por archivo y AWS desde cero).
 
 Pendiente (por orden):
@@ -59,7 +69,6 @@ Pendiente (por orden):
    - Herramienta opcional `check_verithreat` contra `GET /api/v1/indicators/lookup` del Gateway de VeriThreat
      (cabecera `X-API-Key`). Solo funciona en local: VeriThreat no está desplegado públicamente, y es software
      propietario, así que no exponer en este repo nada que no sea ya público.
-   - CD: desplegar desde GitHub Actions con OIDC (sin claves de AWS en GitHub) cuando la CI pase.
    - **Cliente Java (decidido el 16-12-2026, para después del despliegue)**: microservicio Spring Boot en un **repo
      aparte** que recibe alertas y las enriquece llamando a `/triage` (cliente HTTP, API key, timeouts, reintentos).
      Nunca dentro de este repo: el proyecto se queda solo en Python. Java público y demostrable va en proyectos
@@ -79,6 +88,7 @@ src/ioc_triage_agent/
   __init__.py     CLI local: `uv run ioc-triage-agent <indicador>`
 tests/            conftest (httpx.MockTransport), FakeModel (interfaz Model del SDK), casos de normalización
 tests/data/normalization_cases.json   COPIA de verithreat/db/normalization_cases.json
+deploy/github-oidc.yaml  roles del CD (OIDC de GitHub + rol de servicio de CloudFormation), pila aparte
 template.yaml     SAM: Lambda + API Gateway (API key, throttling, cuota diaria) + Secrets Manager + logs + alarmas → SNS
 events/event.json evento de ejemplo para `sam local invoke`
 ```
@@ -112,6 +122,9 @@ events/event.json evento de ejemplo para `sam local invoke`
     `openai.RateLimitError` → 503 con `Retry-After`; `APITimeoutError` → 504; `APIConnectionError` → 502. El cliente
     se crea por triaje y se cierra en un `finally` (si no, al cancelarse: `Event loop is closed`). Medido: 6 triajes
     seguidos → 4 correctos y 2 cortados a 25,0 s, sin errores del event loop.
+12. **La pila tiene rol de servicio** (`cfn-ioc-triage-exec`) y se despliega por CD con aprobación manual. Un tipo de
+    recurso nuevo en `template.yaml` exige ampliar antes ese rol en `deploy/github-oidc.yaml`. Nunca dar a los roles de
+    GitHub permisos sobre recursos directamente: solo changesets.
 
 ## 5. Cosas aprendidas del SDK (openai-agents 0.27.0)
 
