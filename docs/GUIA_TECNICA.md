@@ -499,7 +499,8 @@ permite explícitamente.
 - **Usuario IAM**: identidad con credenciales permanentes. En la nueva experiencia de AWS solo se usan para acceso
   programático, y aquí no se usa ninguno.
 - **Rol IAM**: identidad **sin credenciales fijas** que se "asume" temporalmente. Lo usan:
-  - **Tú**: al hacer `aws login`, la CLI recibe credenciales temporales (12 h) del rol `AccountFullAccessRole`.
+  - **Tú**: al hacer `aws login`, la CLI recibe credenciales temporales del rol `AccountFullAccessRole` y las renueva
+    sola; para desplegar conviene una sesión reciente (ver el apartado 7).
   - **La Lambda**: tiene su propio rol (`AgentFunctionRole`) con dos permisos: escribir logs y leer **su** secreto.
     Si el código intentara leer otro secreto o borrar algo, AWS lo denegaría. Es el **principio de mínimo privilegio**.
 
@@ -591,8 +592,8 @@ Herramienta de línea de comandos sobre CloudFormation para aplicaciones serverl
 ### Primer despliegue (lo que se hizo)
 
 ```bash
-# 0. Login (credenciales temporales de 12 h; repetir cuando caduquen)
-aws login --region eu-north-1
+# 0. Sesión nueva (ver "La sesión de aws login" más abajo)
+aws logout && aws login --region eu-north-1
 aws sts get-caller-identity                     # comprobar identidad
 
 # 1. Construir
@@ -609,6 +610,27 @@ aws cloudformation wait stack-create-complete --stack-name ioc-triage-agent --re
 
 `--capabilities CAPABILITY_IAM` es un "sí, acepto" explícito: el template crea un rol IAM, y CloudFormation exige
 confirmar que lo sabes. `--resolve-s3` deja que SAM cree y use su bucket de despliegue.
+
+### La sesión de `aws login` (y por qué hacer logout antes de desplegar)
+
+`aws login` abre una **sesión** al iniciar sesión en el navegador. A partir de ahí la CLI renueva sola las
+credenciales temporales (cada ~15 minutos) durante semanas, sin volver a pedirte nada. Las llamadas directas
+(`describe-stacks`, `s3 ls`...) funcionan todo ese tiempo, pero **la sesión sigue siendo la del primer login**.
+
+Esto importa porque CloudFormation no crea los recursos con sus propios permisos: los crea **en tu nombre**, derivando
+credenciales de tu sesión. En este proyecto, con una sesión de 12 días, CloudFormation dejó de poder hacerlo:
+
+- Con la plantilla en S3: `S3 error: Access Denied`. En CloudTrail, el `GetObject` de CloudFormation aparecía como
+  `accountId: anonymous`: llegaba a S3 sin identidad.
+- Con la plantilla en la petición: `The security token included in the request is invalid`.
+
+La pista estaba en CloudTrail: el campo `sessionContext.attributes.creationDate` de todas las llamadas, también las
+de ese día, tenía la fecha del primer login. Un `aws logout` + `aws login` lo arregló al instante. Por eso el primer
+paso de cada despliegue es abrir una sesión nueva.
+
+> Lección general: cuando un servicio de AWS falla al actuar *en tu nombre* pero tus llamadas directas funcionan, el
+> problema suele estar en las credenciales derivadas de tu sesión, no en tus permisos. CloudTrail (`userIdentity`,
+> `sessionContext`) es donde se ve.
 
 ### Rellenar el secreto
 

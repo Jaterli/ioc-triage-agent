@@ -103,7 +103,9 @@ SAM CLI (`uv tool install aws-sam-cli`) y Docker.
 
 ```bash
 # 0. Antes de nada: límite de gasto o alerta de presupuesto en la cuenta (p. ej. 5 €).
-aws login --region eu-north-1      # credenciales temporales (12 h), sin claves de acceso en disco
+# Sesión NUEVA antes de cada despliegue: la CLI renueva las credenciales solas durante semanas, pero con una sesión
+# antigua CloudFormation no puede actuar en tu nombre (S3 Access Denied / "security token is invalid").
+aws logout && aws login --region eu-north-1     # credenciales temporales, sin claves de acceso en disco
 aws sts get-caller-identity
 
 # 1. Si cambian las dependencias, regenerar requirements de la Lambda

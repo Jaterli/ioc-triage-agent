@@ -1,6 +1,6 @@
 # IOC Triage Agent — contexto del proyecto
 
-> Estado a 28-12-2026. Léelo antes de tocar nada. El usuario escribe en español y quiere las respuestas en español.
+> Estado a 29-12-2026. Léelo antes de tocar nada. El usuario escribe en español y quiere las respuestas en español.
 
 ## 1. Qué es y para qué
 
@@ -31,6 +31,15 @@ Hecho y verificado:
   profile.aws.amazon.com); no hay usuarios IAM de consola. CLI: `aws login --region eu-north-1` → rol temporal
   `AccountFullAccessRole` (12 h). Se rechazó el Agent Toolkit de AWS (añadiría reglas a este CLAUDE.md y un MCP con
   permisos sin especificar). AWS CLI 2.44 instalada en `~/.local/bin`.
+- **Sesión de `aws login` antigua → CloudFormation falla** (diagnosticado el 29-12-2026). La CLI renueva sola las
+  credenciales hasta 90 días, pero la sesión de rol sigue siendo la del login (`sessionContext.attributes.creationDate`
+  en CloudTrail). Con una sesión de 12 días, las llamadas directas funcionaban y CloudFormation no: `CreateChangeSet`
+  con `TemplateURL` → `S3 error: Access Denied` (el `GetObject` llegaba como `accountId: anonymous`, visto con un
+  trail temporal de eventos de datos), y con `TemplateBody` → `The security token included in the request is
+  invalid`. Se arregla con `aws logout` + `aws login`. **Antes de cada despliegue: `aws logout && aws login`.**
+- **Redesplegado el 29-12-2026** con la decisión 11 (changeset: código de la Lambda + `Body` de la API por arrastre del
+  ARN, sin reemplazos). Endpoint: 403 sin clave, 400 texto libre; 6 triajes seguidos → 4 × 200 y 2 × 503 con
+  `Retry-After`, máximo 21,6 s; logs sin `Event loop is closed`; arranque en frío 2,8 s; 170 MB; alarma en OK.
 - **Publicado en GitHub** (repo público `Jaterli/ioc-triage-agent`, rama `master`). Autor de los commits:
   `Jaterli <jaterli.dev@gmail.com>` (configurado solo en este repo; el historial se reescribió el 17-12-2026 para
   quitar el email antiguo). Revisados ficheros e historial: sin secretos.
@@ -40,9 +49,8 @@ Hecho y verificado:
 
 Pendiente (por orden):
 1. Commits y push: solo cuando el usuario lo pida.
-2. **Redesplegar** los cambios del límite de Groq (hechos el 28-12-2026, decisión 11), hechos solo en local.
-3. Alarma de CloudWatch sin notificación: añadir tema SNS con email. Revisar los límites de gasto de la cuenta.
-4. Ideas, sin decidir:
+2. Alarma de CloudWatch sin notificación: añadir tema SNS con email. Revisar los límites de gasto de la cuenta.
+3. Ideas, sin decidir:
    - Confianza de los `suspicious` algo alta (70 con fuentes contradictorias): valorar un tope en las instrucciones.
    - Herramienta opcional `check_verithreat` contra `GET /api/v1/indicators/lookup` del Gateway de VeriThreat
      (cabecera `X-API-Key`). Solo funciona en local: VeriThreat no está desplegado públicamente, y es software
