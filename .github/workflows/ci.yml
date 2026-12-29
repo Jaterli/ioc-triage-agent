@@ -137,6 +137,7 @@ jobs:
             aws cloudformation delete-change-set --stack-name "$STACK" --change-set-name "$name"
             echo "Sin cambios: no hay nada que desplegar." >> "$GITHUB_STEP_SUMMARY"
           else
+            aws cloudformation delete-change-set --stack-name "$STACK" --change-set-name "$name"
             echo "::error::Changeset fallido: $reason"
             exit 1
           fi
