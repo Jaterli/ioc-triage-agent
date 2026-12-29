@@ -4,10 +4,13 @@ Description: >-
   Pila aparte (ioc-triage-agent-cd): la aplicación no debe crear los roles que la despliegan.
 
 Parameters:
+  # GitHub pone en el "sub" del token el propietario y el repo con sus IDs numéricos inmutables
+  # (propietario@id/repo@id): un repo borrado y recreado con el mismo nombre no hereda el acceso.
+  # IDs: https://api.github.com/repos/<propietario>/<repo> (owner.id e id).
   GitHubRepo:
     Type: String
-    Default: Jaterli/ioc-triage-agent
-    Description: Repositorio (propietario/nombre) autorizado a desplegar.
+    Default: Jaterli@133173069/ioc-triage-agent@1515639941
+    Description: Repositorio autorizado a desplegar, tal como aparece en el sub del token (propietario@id/repo@id).
   AppStackName:
     Type: String
     Default: ioc-triage-agent
