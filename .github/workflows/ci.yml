@@ -1,7 +1,11 @@
-name: CI
+name: CI/CD
 
 # Tests, validación de la plantilla de AWS y dependencias de la Lambda en cada push y pull request.
-# No necesita secretos: los tests usan un modelo y unas APIs falsos (sin red ni tokens).
+# Los tests no necesitan secretos: usan un modelo y unas APIs falsos (sin red ni tokens).
+# En cada push a master, además, despliegue continuo con OIDC (sin claves de AWS en GitHub):
+#   plan   → crea un changeset en la pila y lo muestra en el resumen del job (no cambia nada)
+#   deploy → lo ejecuta tras la aprobación manual del environment "production"
+# Roles de AWS: deploy/github-oidc.yaml. Configuración: README, "Despliegue continuo".
 on:
   push:
     branches: [master]
@@ -11,10 +15,11 @@ on:
 permissions:
   contents: read
 
-# Un push nuevo en la misma rama cancela la ejecución anterior, que ya no importa
+# En un pull request, un push nuevo cancela la ejecución anterior, que ya no importa.
+# En master no: cancelar un despliegue a medias dejaría la pila en mitad de una actualización.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   tests:
@@ -54,3 +59,120 @@ jobs:
 
       - name: Validar template.yaml con cfn-lint
         run: uvx cfn-lint template.yaml
+
+  plan:
+    name: Changeset (plan)
+    needs: [tests, template]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # pedir a GitHub el token OIDC que AWS cambia por credenciales temporales
+    outputs:
+      changeset: ${{ steps.changeset.outputs.name }}
+    env:
+      AWS_REGION: eu-north-1
+      STACK: ioc-triage-agent
+    steps:
+      - uses: actions/checkout@v7
+
+      # Python del runtime de Lambda: sam build instala las dependencias con él (sin contenedor).
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - uses: aws-actions/setup-sam@v3
+        with:
+          use-installer: true
+
+      # Rol que solo puede subir el paquete y CREAR changesets. Credenciales de 1 h, sin claves guardadas.
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true # los logs de un repo público son públicos
+
+      - name: Build y subida del paquete a S3
+        env:
+          SAM_BUCKET: ${{ secrets.SAM_BUCKET }}
+        run: |
+          sam build
+          sam package --s3-bucket "$SAM_BUCKET" --output-template-file packaged.yaml
+
+      - name: Crear changeset
+        id: changeset
+        env:
+          CFN_EXEC_ROLE_ARN: ${{ secrets.CFN_EXEC_ROLE_ARN }}
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+        run: |
+          # Sin email, la suscripción de las alarmas se borraría: mejor fallar.
+          [ -n "$ALARM_EMAIL" ] || { echo "::error::Falta el secreto ALARM_EMAIL"; exit 1; }
+          name="gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # --role-arn: CloudFormation crea los recursos con su rol de servicio, no con el de GitHub.
+          aws cloudformation create-change-set --stack-name "$STACK" --change-set-name "$name" \
+            --template-body file://packaged.yaml --role-arn "$CFN_EXEC_ROLE_ARN" \
+            --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
+            --parameters \
+              ParameterKey=LlmBaseUrl,ParameterValue=https://api.groq.com/openai/v1 \
+              ParameterKey=ModelName,ParameterValue=openai/gpt-oss-120b \
+              ParameterKey=DailyQuota,ParameterValue=200 \
+              ParameterKey=AlarmEmail,ParameterValue="$ALARM_EMAIL" > /dev/null
+          aws cloudformation wait change-set-create-complete --stack-name "$STACK" --change-set-name "$name" || true
+          read -r status reason < <(aws cloudformation describe-change-set --stack-name "$STACK" \
+            --change-set-name "$name" --query '[Status, StatusReason]' --output text)
+          if [ "$status" = "CREATE_COMPLETE" ]; then
+            echo "name=$name" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Changeset \`$name\`"
+              echo "Se ejecuta al aprobar el environment **production**."
+              echo
+              echo "| Acción | Recurso | Tipo | Reemplazo |"
+              echo "|---|---|---|---|"
+              aws cloudformation describe-change-set --stack-name "$STACK" --change-set-name "$name" \
+                --query 'Changes[].ResourceChange.[Action, LogicalResourceId, ResourceType, Replacement]' \
+                --output text | awk -F'\t' '{ printf "| %s | %s | %s | %s |\n", $1, $2, $3, $4 }'
+            } >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$reason" == *"didn't contain changes"* || "$reason" == *"No updates are to be performed"* ]]; then
+            # Push sin cambios de infraestructura ni de código (p. ej. solo documentación): no hay nada que desplegar.
+            aws cloudformation delete-change-set --stack-name "$STACK" --change-set-name "$name"
+            echo "Sin cambios: no hay nada que desplegar." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Changeset fallido: $reason"
+            exit 1
+          fi
+
+  deploy:
+    name: Despliegue (deploy)
+    needs: plan
+    if: needs.plan.outputs.changeset != ''
+    runs-on: ubuntu-latest
+    # Pide aprobación manual antes de arrancar. Además, el rol de deploy solo confía en este environment.
+    environment: production
+    permissions:
+      id-token: write
+    env:
+      AWS_REGION: eu-north-1
+      STACK: ioc-triage-agent
+      CHANGESET: ${{ needs.plan.outputs.changeset }}
+    steps:
+      # Rol que solo puede EJECUTAR changesets ya creados.
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Ejecutar changeset
+        run: |
+          aws cloudformation execute-change-set --stack-name "$STACK" --change-set-name "$CHANGESET"
+          aws cloudformation wait stack-update-complete --stack-name "$STACK"
+
+      # Comprobación barata: sin API key el endpoint debe responder 403 (no gasta cuota ni tokens).
+      - name: Comprobar el endpoint
+        run: |
+          url=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
+          echo "::add-mask::$url"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url" -d '{"indicator": "8.8.8.8"}')
+          echo "Sin API key → $code"
+          [ "$code" = "403" ]

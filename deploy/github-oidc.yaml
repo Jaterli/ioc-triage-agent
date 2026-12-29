@@ -1,0 +1,223 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Despliegue continuo desde GitHub Actions con OIDC, sin claves de AWS en GitHub.
+  Pila aparte (ioc-triage-agent-cd): la aplicación no debe crear los roles que la despliegan.
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Default: Jaterli/ioc-triage-agent
+    Description: Repositorio (propietario/nombre) autorizado a desplegar.
+  AppStackName:
+    Type: String
+    Default: ioc-triage-agent
+    Description: Pila de la aplicación. Los permisos se limitan a ella y a los recursos con su nombre como prefijo.
+  SamBucket:
+    Type: String
+    Description: Bucket donde SAM sube el código y la plantilla (aws-sam-cli-managed-default-samclisourcebucket-...).
+  CreateOidcProvider:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: '"false" si la cuenta ya tiene el proveedor OIDC de GitHub (solo puede haber uno por cuenta).'
+
+Conditions:
+  CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  # Hace que AWS confíe en los tokens que GitHub firma para cada ejecución de un workflow.
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  # Rol de servicio de CloudFormation: es quien crea y cambia los recursos de la aplicación.
+  # Los roles de GitHub no tienen esos permisos: solo pueden pedirle a CloudFormation que use este.
+  CfnExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cfn-ioc-triage-exec
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: app-resources
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Lambda
+                Effect: Allow
+                Action: lambda:*
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppStackName}-*"
+              # El ARN de API Gateway no lleva el nombre de la API: se limita a la región.
+              - Sid: ApiGateway
+                Effect: Allow
+                Action: [apigateway:GET, apigateway:POST, apigateway:PUT, apigateway:PATCH, apigateway:DELETE]
+                Resource: !Sub "arn:aws:apigateway:${AWS::Region}::/*"
+              # Solo los roles de la aplicación (el de la Lambda lo genera SAM con el nombre de la pila delante).
+              # Ni este rol ni los de GitHub empiezan por ese prefijo: no puede ampliarse los permisos.
+              - Sid: AppRoles
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:ListRoleTags
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${AppStackName}-*"
+              - Sid: PassAppRoleToLambda
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${AppStackName}-*"
+                Condition:
+                  StringEquals: { iam:PassedToService: lambda.amazonaws.com }
+              - Sid: Secret
+                Effect: Allow
+                Action: secretsmanager:*
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${AppStackName}/*"
+              - Sid: Logs
+                Effect: Allow
+                Action: logs:*
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AppStackName}-*"
+              # DescribeLogGroups no admite restringir por grupo.
+              - Sid: DescribeLogs
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+              - Sid: Alarms
+                Effect: Allow
+                Action: [cloudwatch:PutMetricAlarm, cloudwatch:DeleteAlarms, cloudwatch:DescribeAlarms,
+                         cloudwatch:TagResource, cloudwatch:UntagResource, cloudwatch:ListTagsForResource]
+                Resource: !Sub "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AppStackName}-*"
+              - Sid: Topic
+                Effect: Allow
+                Action: sns:*
+                Resource: !Sub "arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${AppStackName}-*"
+              # Lambda lee el paquete de código del bucket con los permisos de quien despliega (este rol).
+              - Sid: ReadArtifacts
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub "arn:aws:s3:::${SamBucket}/*"
+
+  # Lo asume el job "plan": sube el paquete y crea un changeset, pero NO puede ejecutarlo.
+  # Solo desde la rama master del repositorio.
+  GitHubPlanRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-ioc-triage-plan
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:ref:refs/heads/master"
+      Policies:
+        - PolicyName: plan
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: UploadArtifacts
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub "arn:aws:s3:::${SamBucket}/*"
+              - Sid: ListArtifacts
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !Sub "arn:aws:s3:::${SamBucket}"
+              - Sid: ChangeSets
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ListChangeSets
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:GetTemplateSummary
+                Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
+              # La plantilla usa la transformación de SAM: crear el changeset exige permiso sobre ella.
+              - Sid: SamTransform
+                Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31"
+              - Sid: ValidateTemplate
+                Effect: Allow
+                Action: cloudformation:ValidateTemplate
+                Resource: "*"
+              - Sid: PassExecRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CfnExecRole.Arn
+                Condition:
+                  StringEquals: { iam:PassedToService: cloudformation.amazonaws.com }
+
+  # Lo asume el job "deploy": solo ejecuta changesets ya creados. Exige el environment "production"
+  # de GitHub, que pide aprobación manual antes de arrancar el job.
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: github-ioc-triage-deploy
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub "repo:${GitHubRepo}:environment:production"
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ExecuteChangeSets
+                Effect: Allow
+                Action:
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                Resource: !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppStackName}/*"
+              - Sid: PassExecRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CfnExecRole.Arn
+                Condition:
+                  StringEquals: { iam:PassedToService: cloudformation.amazonaws.com }
+
+Outputs:
+  PlanRoleArn:
+    Description: Secreto AWS_PLAN_ROLE_ARN del repositorio.
+    Value: !GetAtt GitHubPlanRole.Arn
+  DeployRoleArn:
+    Description: Secreto AWS_DEPLOY_ROLE_ARN del environment "production".
+    Value: !GetAtt GitHubDeployRole.Arn
+  CfnExecRoleArn:
+    Description: Secreto CFN_EXEC_ROLE_ARN del repositorio (rol de servicio de la pila de la aplicación).
+    Value: !GetAtt CfnExecRole.Arn
