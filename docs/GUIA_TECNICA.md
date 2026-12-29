@@ -437,6 +437,7 @@ se crean 12.
 | `ModelName` | `openai/gpt-oss-120b` | Modelo del LLM |
 | `LlmBaseUrl` | `https://api.groq.com/openai/v1` | Proveedor (vacío = OpenAI) |
 | `DailyQuota` | `200` | Peticiones máximas al día |
+| `AlarmEmail` | tu email (no se guarda en el repo) | Destino de las alarmas. Vacío = no se crea la suscripción |
 
 **`Resources`** — lo que se crea:
 
@@ -446,7 +447,10 @@ se crean 12.
 | `AgentLogGroup` | CloudWatch Log Group | Carpeta de logs de la Lambda, retención 14 días (sin retención se guardarían para siempre, y cuesta) |
 | `AgentApi` | API Gateway REST API | El endpoint. `ApiKeyRequired: true` y un *usage plan* con *throttle* (1 pet/s, ráfagas de 2) y cuota diaria. SAM genera además la API key, el usage plan, la asociación clave-plan, el *stage* `prod` y el *deployment* |
 | `AgentFunction` | Lambda Function | Python 3.13, 512 MB de memoria, timeout 28 s. Variables de entorno: `SECRET_ARN`, `MODEL`, `LLM_BASE_URL`, `LOG_LEVEL` y las claves vacías (solo para `sam local`). SAM genera el **rol IAM** con la política de leer **solo su secreto**, y el permiso para que API Gateway la invoque |
-| `AgentErrorsAlarm` | CloudWatch Alarm | Se activa si en 5 minutos hay al menos 1 error de la Lambda. Hoy no notifica a nadie: para recibir un email habría que añadirle un tema SNS |
+| `AgentErrorsAlarm` | CloudWatch Alarm | Se activa si en 5 minutos hay al menos 1 error **de la Lambda**. Ojo: el handler captura las excepciones y responde 5xx, y para Lambda eso es una ejecución correcta; esta métrica solo cuenta el timeout de 28 s o un fallo al arrancar |
+| `ApiServerErrorsAlarm` | CloudWatch Alarm | Se activa con 3 o más respuestas 5xx **de la API** en 5 minutos (Groq o las fuentes caídas, plazo agotado, límite de tokens repetido). Es la que detecta los problemas reales. Los 429 del throttling no cuentan |
+| `AlarmTopic` | SNS Topic | "Buzón" al que las dos alarmas publican cuando saltan |
+| `AlarmEmailSubscription` | SNS Subscription | Reenvía el tema a `AlarmEmail`. Solo se crea si el parámetro no está vacío (`Conditions: HasAlarmEmail`). AWS manda un email de confirmación: hasta pulsar el enlace no llega nada |
 
 **`Outputs`** — datos que se muestran tras desplegar: `ApiUrl` (la URL del endpoint), `ApiKeyId` (el id de la API
 key, no su valor) y `SecretArn`.
@@ -548,8 +552,14 @@ cambiar el valor sin redesplegar. Cuesta ~0,40 $/mes por secreto.
   | filter event = "triage_done"
   | stats count() by verdict
   ```
-- **Métricas y alarmas**: Lambda publica métricas automáticamente (invocaciones, errores, duración). La alarma vigila
-  `Errors`.
+- **Métricas y alarmas**: Lambda y API Gateway publican métricas automáticamente (invocaciones, errores, duración,
+  respuestas 4xx/5xx). Una alarma vigila una métrica y, al pasar un umbral, cambia de estado (`OK` → `ALARM`) y
+  publica en un tema **SNS** (*Simple Notification Service*), que reenvía el aviso a sus suscriptores: aquí, un email.
+  `TreatMissingData: notBreaching` hace que "sin tráfico" cuente como "todo bien".
+- **Presupuesto (AWS Budgets)**: avisa por email cuando el gasto de **toda la cuenta** supera una cifra (real o
+  prevista). **No corta nada**: AWS no tiene tope de gasto. Lo que limita la factura de verdad es la cuota diaria,
+  el throttling y el timeout. Aquí: 5 USD/mes, aviso al 80 % del gasto real y al 100 % de la previsión. Se crea con la
+  CLI (ver README, paso 6) porque CloudFormation no admite `AWS::Budgets::Budget` en eu-north-1.
 
 ### 6.7. CloudFormation, stacks y changesets
 
@@ -603,7 +613,8 @@ sam build --use-container
 # 2. Crear el changeset SIN ejecutarlo, revisarlo y luego ejecutarlo
 sam deploy --stack-name ioc-triage-agent --region eu-north-1 --resolve-s3 --capabilities CAPABILITY_IAM \
   --no-execute-changeset \
-  --parameter-overrides LlmBaseUrl=https://api.groq.com/openai/v1 ModelName=openai/gpt-oss-120b DailyQuota=200
+  --parameter-overrides LlmBaseUrl=https://api.groq.com/openai/v1 ModelName=openai/gpt-oss-120b DailyQuota=200 \
+    AlarmEmail=<tu email>
 aws cloudformation execute-change-set --change-set-name <ARN del changeset> --region eu-north-1
 aws cloudformation wait stack-create-complete --stack-name ioc-triage-agent --region eu-north-1
 ```
@@ -724,8 +735,8 @@ es el mejor punto de partida para explorar. Recuerda seleccionar la región **eu
 | LLM (Groq, plan gratuito) | 0 $ dentro de sus límites |
 | VirusTotal, AbuseIPDB, ThreatFox | Planes gratuitos |
 
-La cuota de 200 peticiones/día acota el peor caso. Conviene tener un límite de gasto o una alerta de presupuesto en
-la cuenta.
+La cuota de 200 peticiones/día acota el peor caso. Además hay un aviso de presupuesto de 5 USD/mes para toda la
+cuenta (avisa, no corta), útil para detectar recursos olvidados.
 
 ---
 
@@ -738,7 +749,6 @@ la cuenta.
   límite mayor: el plan de pago de Groq, OpenAI o un modelo más pequeño (`openai/gpt-oss-20b`).
 - **Límites de las fuentes gratuitas:** VirusTotal, 4 peticiones/min y 500/día; AbuseIPDB, 1.000/día.
 - **Confianza de los `suspicious`** algo alta (70) cuando las fuentes se contradicen: es criterio del modelo.
-- **La alarma no avisa a nadie** hasta que se le añada un tema SNS con un email.
 - **La API key no identifica usuarios**: para clientes distintos haría falta autenticación real (Cognito, IAM o un
   *authorizer*).
 

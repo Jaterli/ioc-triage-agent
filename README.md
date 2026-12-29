@@ -18,7 +18,7 @@ Cliente ──x-api-key──▶ API Gateway (REST, cuota + throttling)
                      ├─ Agent + tools ──▶ VirusTotal / AbuseIPDB / ThreatFox
                      └─ Informe tipado (Pydantic) vía herramienta submit_report
                             │
-            Secrets Manager ┘└ CloudWatch Logs (JSON) + alarma de errores
+            Secrets Manager ┘└ CloudWatch Logs (JSON) + alarmas → SNS → email
 ```
 
 ## Ejemplo
@@ -102,7 +102,6 @@ Requisitos: cuenta de AWS, [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/u
 SAM CLI (`uv tool install aws-sam-cli`) y Docker.
 
 ```bash
-# 0. Antes de nada: límite de gasto o alerta de presupuesto en la cuenta (p. ej. 5 €).
 # Sesión NUEVA antes de cada despliegue: la CLI renueva las credenciales solas durante semanas, pero con una sesión
 # antigua CloudFormation no puede actuar en tu nombre (S3 Access Denied / "security token is invalid").
 aws logout && aws login --region eu-north-1     # credenciales temporales, sin claves de acceso en disco
@@ -117,7 +116,8 @@ sam build --use-container
 # 3. Changeset sin ejecutar: revisar qué se va a crear o cambiar y después ejecutarlo
 sam deploy --stack-name ioc-triage-agent --region eu-north-1 --resolve-s3 --capabilities CAPABILITY_IAM \
   --no-execute-changeset \
-  --parameter-overrides LlmBaseUrl=https://api.groq.com/openai/v1 ModelName=openai/gpt-oss-120b DailyQuota=200
+  --parameter-overrides LlmBaseUrl=https://api.groq.com/openai/v1 ModelName=openai/gpt-oss-120b DailyQuota=200 \
+    AlarmEmail=<tu email>
 aws cloudformation execute-change-set --change-set-name <ARN del changeset> --region eu-north-1
 
 # 4. Rellenar el secreto desde .env con un fichero temporal (las claves no pasan por la línea de comandos)
@@ -130,6 +130,19 @@ rm /tmp/secret.json
 aws cloudformation describe-stacks --stack-name ioc-triage-agent --region eu-north-1 --query "Stacks[0].Outputs"
 aws apigateway get-api-key --api-key <ApiKeyId> --include-value --query value --output text --region eu-north-1
 curl -X POST "<ApiUrl>" -H "x-api-key: <API key>" -d '{"indicator": "8.8.8.8"}'
+
+# 6. Aviso de presupuesto (una sola vez por cuenta). CloudFormation no admite AWS::Budgets::Budget en eu-north-1,
+#    así que se crea con la CLI (la API de Budgets es global). Avisa con gasto real > 80 % y previsión > 100 %.
+aws budgets create-budget --account-id <id de la cuenta> --region us-east-1 \
+  --budget '{"BudgetName":"ioc-triage-agent-monthly","BudgetType":"COST","TimeUnit":"MONTHLY","BudgetLimit":{"Amount":"5","Unit":"USD"}}' \
+  --notifications-with-subscribers '[
+    {"Notification":{"NotificationType":"ACTUAL","ComparisonOperator":"GREATER_THAN","Threshold":80,"ThresholdType":"PERCENTAGE"},
+     "Subscribers":[{"SubscriptionType":"EMAIL","Address":"<tu email>"}]},
+    {"Notification":{"NotificationType":"FORECASTED","ComparisonOperator":"GREATER_THAN","Threshold":100,"ThresholdType":"PERCENTAGE"},
+     "Subscribers":[{"SubscriptionType":"EMAIL","Address":"<tu email>"}]}]'
+
+# Tras el primer despliegue con AlarmEmail: confirmar la suscripción desde el email «AWS Notification -
+# Subscription Confirmation». Sin confirmar, las alarmas no avisan.
 
 # Logs en directo
 sam logs -n AgentFunction --stack-name ioc-triage-agent --region eu-north-1 --tail

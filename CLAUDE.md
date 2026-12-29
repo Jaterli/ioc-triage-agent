@@ -45,12 +45,16 @@ Hecho y verificado:
   quitar el email antiguo). Revisados ficheros e historial: sin secretos.
 - **CI** (`.github/workflows/ci.yml`): `pytest` + `src/requirements.txt` al día con `uv.lock` + `cfn-lint`, en cada
   push a `master` y en los pull requests. Sin secretos. `setup-uv` se fija a versión completa (no publica `v10`).
+- **Alarmas por email (29-12-2026)**: tema SNS `ioc-triage-agent-alarms` con suscripción a `AlarmEmail` (parámetro;
+  el email no va en el repo, se pasa en `--parameter-overrides`). Dos alarmas: `Errors` de la Lambda (solo timeout o
+  fallo de arranque: el handler captura las excepciones) y `5XXError` de la API (≥3 en 5 min). Presupuesto
+  `ioc-triage-agent-monthly` de 5 USD/mes creado **con la CLI**, no en la plantilla: CloudFormation no admite
+  `AWS::Budgets::Budget` en eu-north-1. Avisos al 80 % real y 100 % previsto. AWS no permite topes de gasto.
 - `docs/GUIA_TECNICA.md`: guía para desarrolladores que empiezan (aplicación, archivo por archivo y AWS desde cero).
 
 Pendiente (por orden):
 1. Commits y push: solo cuando el usuario lo pida.
-2. Alarma de CloudWatch sin notificación: añadir tema SNS con email. Revisar los límites de gasto de la cuenta.
-3. Ideas, sin decidir:
+2. Ideas, sin decidir:
    - Confianza de los `suspicious` algo alta (70 con fuentes contradictorias): valorar un tope en las instrucciones.
    - Herramienta opcional `check_verithreat` contra `GET /api/v1/indicators/lookup` del Gateway de VeriThreat
      (cabecera `X-API-Key`). Solo funciona en local: VeriThreat no está desplegado públicamente, y es software
@@ -75,7 +79,7 @@ src/ioc_triage_agent/
   __init__.py     CLI local: `uv run ioc-triage-agent <indicador>`
 tests/            conftest (httpx.MockTransport), FakeModel (interfaz Model del SDK), casos de normalización
 tests/data/normalization_cases.json   COPIA de verithreat/db/normalization_cases.json
-template.yaml     SAM: Lambda + API Gateway (API key, throttling, cuota diaria) + Secrets Manager + logs + alarma
+template.yaml     SAM: Lambda + API Gateway (API key, throttling, cuota diaria) + Secrets Manager + logs + alarmas → SNS
 events/event.json evento de ejemplo para `sam local invoke`
 ```
 
