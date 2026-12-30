@@ -73,7 +73,9 @@ Pendiente (por orden):
      aparte** que recibe alertas y las enriquece llamando a `/triage` (cliente HTTP, API key, timeouts, reintentos).
      Nunca dentro de este repo: el proyecto se queda solo en Python. Java público y demostrable va en proyectos
      propios (p. ej. Spring Boot en AWS); VeriThreat ya tiene Java, pero es privado.
-   - Entrada en jaterli.com (proyecto + post) y línea en el CV cuando esté desplegado.
+   - Línea en el CV. La entrada de jaterli.com está escrita (30-12-2026): `../jaterli.com/src/content/projects/2026/IOC
+     Triage Agent. Agente de IA para el triaje de indicadores de compromiso en AWS.md` + portada
+     `public/images/proyectos/projects.ioc-triage-agent.webp`. Al publicarla, enlazarla desde el README.
 
 ## 3. Estructura
 
